@@ -1,0 +1,1523 @@
+--[[
+CCXHUB - LocalScript (ภาษาไทย)
+ฟีเจอร์:
+- หน้าโหลด + โปรไฟล์ผู้เล่นมุมล่างซ้าย (รูปอวตาร, ชื่อ, ID, สถานะ)
+- ระบบคีย์จากเว็บ (เริ่มนับเวลาเฉพาะตอนกดปุ่ม "ใช้คีย์")
+- บินเก็บเหรียญต่อเนื่อง + เลี่ยงเหรียญใกล้ฆาตกร + เก็บปืนไวและยิงฆาตกรอัตโนมัติ
+- ESP บอกบทบาทผู้เล่นและปืนตก
+- ปรับความเร็วได้สูงสุด 50 studs/s
+- โหมดจอดำเต็มจอ แสดงเหรียญที่ได้ EXP เลเวล และเวลาคีย์คงเหลือ (เปิด-ปิด UI ได้ตลอด)
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+
+-- ==========================================
+-- ตั้งค่าระบบคีย์และเวลา
+-- ==========================================
+local KEY_SYSTEM_ENABLED = true
+local KEY_URL = "https://example.com/keys.json" -- เปลี่ยนเป็นลิงก์ไฟล์คีย์บนเว็บของคุณ
+local DEFAULT_KEY_DURATION = 3600 -- วินาที (เริ่มนับตอนกด "ใช้คีย์")
+
+-- คีย์สำรองสำหรับทดสอบออฟไลน์
+local FALLBACK_KEYS = {
+	["TEST-123"] = { enabled = true, duration_seconds = 3600 },
+}
+
+-- ==========================================
+-- ตั้งค่าการทำงานของสคริปต์
+-- ==========================================
+local SPEED_LEVELS = { 20, 30, 40, 50 }
+local speedIndex = 1
+local SPEED = SPEED_LEVELS[speedIndex]
+
+local BELOW_COIN = 0.5
+local ARRIVAL_DISTANCE = 3.2
+local MURDERER_AVOID_DISTANCE = 18
+local TARGET_STUCK_TIMEOUT = 1.6
+local SCAN_INTERVAL = 0.25
+
+local keyVerified = not KEY_SYSTEM_ENABLED
+local keyStartTime = nil
+local keyDurationSeconds = DEFAULT_KEY_DURATION
+
+local running = false
+local autoGunShoot = true
+local avoidMurderer = true
+local roleEspEnabled = true
+local gunEspEnabled = true
+local blackScreenEnabled = false
+local uiVisible = true
+local minimized = false
+
+local flightConnection, noclipConnection, espConnection, tickerConnection
+local currentTarget
+local targetFirstTouchTime = nil
+local lastCoinScanTime = 0
+local cachedCoins = {}
+local collectedSession = {}
+
+local velocity, orientation, attachment
+local gui, mainPanel, statusLabel, profileStatusLabel
+local blackScreenFrame, statsLabel, exitBlackBtn
+local lastShotTime = 0
+local lastEspUpdate = 0
+
+local statsInitialized = false
+local coinsGainedSession = 0
+local expGainedSession = 0
+local currentLevel = 0
+local lastKnownCoins = 0
+local lastKnownExp = 0
+
+local playerEspObjects = {}
+local gunEspObjects = {}
+
+local THEME = {
+	Bg = Color3.fromRGB(13, 15, 22),
+	Card = Color3.fromRGB(20, 23, 34),
+	CardHover = Color3.fromRGB(26, 30, 44),
+	Header = Color3.fromRGB(18, 21, 32),
+	Stroke = Color3.fromRGB(56, 72, 118),
+	NeonCyan = Color3.fromRGB(34, 211, 238),
+	NeonPurple = Color3.fromRGB(168, 85, 247),
+	NeonGreen = Color3.fromRGB(34, 197, 94),
+	NeonRed = Color3.fromRGB(248, 113, 113),
+	NeonGold = Color3.fromRGB(250, 204, 21),
+	TextMain = Color3.fromRGB(241, 245, 249),
+	TextSub = Color3.fromRGB(148, 163, 184),
+}
+
+local function addCorner(inst, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 10)
+	c.Parent = inst
+	return c
+end
+
+local function addStroke(inst, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color or THEME.Stroke
+	s.Thickness = thickness or 1.2
+	s.Transparency = transparency or 0.25
+	s.Parent = inst
+	return s
+end
+
+local function makeDraggable(dragHandle, targetFrame)
+	if not dragHandle or not targetFrame then return end
+	local dragging = false
+	local dragInput, dragStart, startPosition
+
+	dragHandle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPosition = targetFrame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	dragHandle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			targetFrame.Position = UDim2.new(
+				startPosition.X.Scale,
+				startPosition.X.Offset + delta.X,
+				startPosition.Y.Scale,
+				startPosition.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function getRemainingKeySeconds()
+	if not KEY_SYSTEM_ENABLED then return math.huge end
+	if not keyVerified or not keyStartTime then return keyDurationSeconds end
+	return (keyStartTime + keyDurationSeconds) - os.time()
+end
+
+local function formatTime(sec)
+	if sec == math.huge then return "ไม่จำกัด" end
+	if sec <= 0 then return "หมดอายุแล้ว" end
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = math.floor(sec % 60)
+	return string.format("%02d:%02d:%02d", h, m, s)
+end
+
+local function refreshProfileStatus()
+	if not profileStatusLabel or not profileStatusLabel.Parent then return end
+	local stateText = running and "กำลังฟาร์ม" or "สแตนด์บาย"
+	if not keyVerified then
+		profileStatusLabel.Text = "รออนุมัติคีย์ • พร้อมใช้งาน"
+		profileStatusLabel.TextColor3 = THEME.NeonGold
+	elseif getRemainingKeySeconds() <= 0 then
+		profileStatusLabel.Text = "คีย์หมดอายุแล้ว"
+		profileStatusLabel.TextColor3 = THEME.NeonRed
+	else
+		profileStatusLabel.Text = string.format("%s • เหลือ %s", stateText, formatTime(getRemainingKeySeconds()))
+		profileStatusLabel.TextColor3 = running and THEME.NeonGreen or THEME.NeonCyan
+	end
+end
+
+local function fetchRemoteKeys()
+	local rawText = nil
+	pcall(function()
+		if game.HttpGet then
+			rawText = game:HttpGet(KEY_URL, true)
+		end
+	end)
+	if not rawText then
+		pcall(function()
+			rawText = HttpService:GetAsync(KEY_URL, false)
+		end)
+	end
+	if type(rawText) == "string" and #rawText > 0 then
+		local okDecode, decoded = pcall(function()
+			return HttpService:JSONDecode(rawText)
+		end)
+		if okDecode and type(decoded) == "table" then
+			return type(decoded.keys) == "table" and decoded.keys or decoded
+		end
+	end
+	return FALLBACK_KEYS
+end
+
+local function getEspParent()
+	local ok, parent = pcall(function() return CoreGui end)
+	return (ok and parent) and parent or player:WaitForChild("PlayerGui")
+end
+
+local function clearPlayerEsp(plr)
+	local data = playerEspObjects[plr]
+	if data then
+		if data.Highlight then pcall(function() data.Highlight:Destroy() end) end
+		if data.Billboard then pcall(function() data.Billboard:Destroy() end) end
+		playerEspObjects[plr] = nil
+	end
+end
+
+local function clearAllPlayerEsp()
+	for plr in pairs(playerEspObjects) do clearPlayerEsp(plr) end
+end
+
+local function clearGunEsp(gunObj)
+	local data = gunEspObjects[gunObj]
+	if data then
+		if data.Highlight then pcall(function() data.Highlight:Destroy() end) end
+		if data.Billboard then pcall(function() data.Billboard:Destroy() end) end
+		gunEspObjects[gunObj] = nil
+	end
+end
+
+local function clearAllGunEsp()
+	for gunObj in pairs(gunEspObjects) do clearGunEsp(gunObj) end
+end
+
+local function findNumericStat(keywords)
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local containers = {}
+	if leaderstats then table.insert(containers, leaderstats) end
+	table.insert(containers, player)
+	if player.Character then table.insert(containers, player.Character) end
+
+	for _, container in ipairs(containers) do
+		for _, child in ipairs(container:GetDescendants()) do
+			if child:IsA("IntValue") or child:IsA("NumberValue") then
+				local lowerName = string.lower(child.Name)
+				for _, kw in ipairs(keywords) do
+					if string.find(lowerName, kw) then
+						return tonumber(child.Value) or 0
+					end
+				end
+			end
+		end
+	end
+	return 0
+end
+
+local function refreshPlayerStats()
+	local coinsNow = findNumericStat({ "coin", "coins", "gem", "gems", "money", "cash" })
+	local expNow = findNumericStat({ "exp", "xp", "experience", "point", "points" })
+	local levelNow = findNumericStat({ "level", "lvl", "rank", "stage" })
+
+	if not statsInitialized then
+		lastKnownCoins = coinsNow
+		lastKnownExp = expNow
+		statsInitialized = true
+	else
+		if coinsNow > lastKnownCoins then
+			coinsGainedSession += (coinsNow - lastKnownCoins)
+		end
+		if expNow > lastKnownExp then
+			expGainedSession += (expNow - lastKnownExp)
+		end
+		lastKnownCoins = coinsNow
+		lastKnownExp = expNow
+	end
+
+	if levelNow > 0 then
+		currentLevel = levelNow
+	end
+
+	return coinsNow, expNow, currentLevel
+end
+
+local function updateBlackScreenDisplay()
+	if not statsLabel then return end
+	local totalCoins, totalExp, lvl = refreshPlayerStats()
+	statsLabel.Text = string.format(
+		"เหรียญที่เก็บได้ : +%d  (ในตัว %d)\nEXP ที่ได้รอบนี้ : +%d  (ทั้งหมด %d)\nเลเวลปัจจุบัน   : %d\nเวลาคีย์คงเหลือ : %s",
+		coinsGainedSession, totalCoins, expGainedSession, totalExp, lvl, formatTime(getRemainingKeySeconds())
+	)
+end
+
+local function setBlackScreen(state)
+	blackScreenEnabled = state
+	if blackScreenFrame then blackScreenFrame.Visible = blackScreenEnabled end
+	if blackScreenEnabled then updateBlackScreenDisplay() end
+end
+
+local function setUiVisible(state)
+	uiVisible = state
+	if mainPanel then mainPanel.Visible = uiVisible end
+end
+
+local function getCharacterParts()
+	local character = player.Character
+	if not character then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 then return end
+	return character, humanoid, root
+end
+
+local function getPartOrModelPosition(obj)
+	if not obj or not obj.Parent then return nil end
+	if obj:IsA("BasePart") then return obj.Position end
+	if obj:IsA("Model") then
+		local ok, pivot = pcall(function() return obj:GetPivot() end)
+		if ok and pivot then return pivot.Position end
+	end
+	local sub = obj:FindFirstChild("MainCoin") or obj:FindFirstChild("CoinVisual") or obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+	return (sub and sub:IsA("BasePart")) and sub.Position or nil
+end
+
+local function getPartOrModelAdornee(obj)
+	if not obj or not obj.Parent then return nil end
+	if obj:IsA("BasePart") then return obj end
+	if obj:IsA("Model") then return obj.PrimaryPart or obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true) end
+	return obj:FindFirstChild("Handle") or obj:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function hasToolMatching(targetPlayer, keywords)
+	if not targetPlayer then return false end
+	for _, container in ipairs({ targetPlayer.Character, targetPlayer:FindFirstChildOfClass("Backpack") }) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") then
+					local n = string.lower(item.Name)
+					for _, kw in ipairs(keywords) do
+						if string.find(n, kw) then return true end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function getPlayerRole(targetPlayer)
+	if not targetPlayer then return "ผู้บริสุทธิ์", THEME.NeonGreen end
+	if targetPlayer.Team then
+		local tName = string.lower(targetPlayer.Team.Name)
+		if string.find(tName, "murder") then return "ฆาตกร", THEME.NeonRed end
+		if string.find(tName, "sheriff") or string.find(tName, "hero") then return "นายอำเภอ", THEME.NeonCyan end
+	end
+	if hasToolMatching(targetPlayer, { "knife", "murder" }) then return "ฆาตกร", THEME.NeonRed end
+	if hasToolMatching(targetPlayer, { "gun", "revolver", "pistol", "sheriff" }) then return "นายอำเภอ", THEME.NeonCyan end
+	return "ผู้บริสุทธิ์", THEME.NeonGreen
+end
+
+local function getMurderer()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and getPlayerRole(plr) == "ฆาตกร" then
+			local char = plr.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if root and hum and hum.Health > 0 then return plr, root.Position end
+		end
+	end
+	return nil, nil
+end
+
+local function isPositionNearMurderer(pos)
+	if not avoidMurderer or not pos then return false end
+	local _, murderPos = getMurderer()
+	return murderPos and ((pos - murderPos).Magnitude <= MURDERER_AVOID_DISTANCE) or false
+end
+
+local function isDroppedGun(obj)
+	if not obj or not obj.Parent or not (obj:IsA("BasePart") or obj:IsA("Model")) then return false end
+	local nameLower = string.lower(obj.Name)
+	if nameLower == "gundrop" or nameLower == "gun" or string.find(nameLower, "gundrop") then
+		local anc = obj:FindFirstAncestorOfClass("Model")
+		if not anc or not anc:FindFirstChildOfClass("Humanoid") then return true end
+	end
+	return false
+end
+
+local function findAllDroppedGuns()
+	local list = {}
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if isDroppedGun(obj) then table.insert(list, obj) end
+	end
+	return list
+end
+
+local function findNearestDroppedGun()
+	local bestPart, bestPos, bestDist = nil, nil, math.huge
+	local _, _, root = getCharacterParts()
+	if not root then return nil, nil end
+	for _, obj in ipairs(findAllDroppedGuns()) do
+		local pos = getPartOrModelPosition(obj)
+		if pos then
+			local d = (pos - root.Position).Magnitude
+			if d < bestDist then bestPart, bestPos, bestDist = obj, pos, d end
+		end
+	end
+	return bestPart, bestPos
+end
+
+local function getGunTool()
+	for _, container in ipairs({ player.Character, player:FindFirstChildOfClass("Backpack") }) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") then
+					local n = string.lower(item.Name)
+					if string.find(n, "gun") or string.find(n, "revolver") or string.find(n, "pistol") then
+						return item
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function shootMurdererIfReady()
+	if not autoGunShoot then return false end
+	local character, humanoid, root = getCharacterParts()
+	if not root then return false end
+	local gun = getGunTool()
+	local _, murderPos = getMurderer()
+	if not gun or not murderPos then return false end
+
+	if gun.Parent ~= character and humanoid then
+		pcall(function() humanoid:EquipTool(gun) end)
+	end
+	local aimCFrame = CFrame.lookAt(root.Position, Vector3.new(murderPos.X, root.Position.Y, murderPos.Z))
+	if orientation then orientation.CFrame = aimCFrame else root.CFrame = aimCFrame end
+
+	if tick() - lastShotTime >= 0.15 then
+		lastShotTime = tick()
+		local fired = false
+		for _, desc in ipairs(gun:GetDescendants()) do
+			if desc:IsA("RemoteEvent") then
+				pcall(function()
+					desc:FireServer(murderPos)
+					desc:FireServer(CFrame.lookAt(root.Position, murderPos), murderPos)
+					fired = true
+				end)
+			end
+		end
+		if not fired then pcall(function() gun:Activate() end) end
+	end
+	return true
+end
+
+local function scanCoinsCached()
+	local now = tick()
+	if now - lastCoinScanTime < SCAN_INTERVAL and #cachedCoins > 0 then
+		return cachedCoins
+	end
+	lastCoinScanTime = now
+	local list = {}
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj.Name == "CoinContainer" then
+			for _, child in ipairs(obj:GetChildren()) do
+				if child:IsA("BasePart") or child:IsA("Model") or child.Name == "Coin_Server" or string.find(string.lower(child.Name), "coin") then
+					table.insert(list, child)
+				end
+			end
+		end
+	end
+
+	if #list == 0 then
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj.Name == "Coin_Server" and (obj:IsA("BasePart") or obj:IsA("Model")) then
+				table.insert(list, obj)
+			end
+		end
+	end
+
+	cachedCoins = list
+	return cachedCoins
+end
+
+local function isCoinStillValid(coin)
+	if not coin or not coin.Parent or not coin:IsDescendantOf(Workspace) then
+		return false
+	end
+	if coin:IsA("BasePart") and coin.Transparency >= 0.98 then
+		return false
+	end
+	local pos = getPartOrModelPosition(coin)
+	return pos ~= nil
+end
+
+local function nearestCoin()
+	local _, _, root = getCharacterParts()
+	if not root then return nil end
+
+	local best, bestDistance = nil, math.huge
+	for _, coin in ipairs(scanCoinsCached()) do
+		if not collectedSession[coin] and isCoinStillValid(coin) then
+			local pos = getPartOrModelPosition(coin)
+			if pos and not isPositionNearMurderer(pos) then
+				local distance = (pos - root.Position).Magnitude
+				if distance < bestDistance then
+					best, bestDistance = coin, distance
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function setCharacterCollision(character, canCollide)
+	if not character then return end
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then part.CanCollide = canCollide end
+	end
+end
+
+local function stopFlight()
+	running = false
+	currentTarget = nil
+	targetFirstTouchTime = nil
+
+	if flightConnection then flightConnection:Disconnect(); flightConnection = nil end
+	if noclipConnection then noclipConnection:Disconnect(); noclipConnection = nil end
+	if velocity then velocity:Destroy(); velocity = nil end
+	if orientation then orientation:Destroy(); orientation = nil end
+	if attachment then attachment:Destroy(); attachment = nil end
+
+	local character, humanoid = getCharacterParts()
+	if character then setCharacterCollision(character, true) end
+	if humanoid then humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+	refreshProfileStatus()
+end
+
+local function startFlight()
+	if not keyVerified then
+		if statusLabel then statusLabel.Text = "กรุณากดใช้คีย์ก่อนเริ่มทำงาน" end
+		return false
+	end
+	if getRemainingKeySeconds() <= 0 then
+		if statusLabel then statusLabel.Text = "คีย์หมดอายุแล้ว" end
+		return false
+	end
+
+	local _, humanoid, root = getCharacterParts()
+	if not root then
+		if statusLabel then statusLabel.Text = "สถานะ: ตัวละครยังไม่พร้อม" end
+		return false
+	end
+
+	stopFlight()
+	running = true
+	table.clear(collectedSession)
+	refreshProfileStatus()
+
+	attachment = Instance.new("Attachment")
+	attachment.Name = "CCXHUB_FlightAttachment"
+	attachment.Parent = root
+
+	velocity = Instance.new("LinearVelocity")
+	velocity.Name = "CCXHUB_FlightVelocity"
+	velocity.Attachment0 = attachment
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.MaxForce = math.huge
+	velocity.VectorVelocity = Vector3.zero
+	velocity.Parent = root
+
+	orientation = Instance.new("AlignOrientation")
+	orientation.Name = "CCXHUB_FlightOrientation"
+	orientation.Attachment0 = attachment
+	orientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	orientation.MaxTorque = math.huge
+	orientation.Responsiveness = 60
+	orientation.CFrame = root.CFrame
+	orientation.Parent = root
+
+	humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+
+	noclipConnection = RunService.Stepped:Connect(function()
+		if running and player.Character then
+			setCharacterCollision(player.Character, false)
+		end
+	end)
+
+	flightConnection = RunService.Heartbeat:Connect(function()
+		if not running then return end
+
+		if getRemainingKeySeconds() <= 0 then
+			stopFlight()
+			if statusLabel then statusLabel.Text = "คีย์หมดอายุแล้ว ระบบหยุดทำงาน" end
+			return
+		end
+
+		local _, _, currentRoot = getCharacterParts()
+		if not currentRoot then stopFlight(); return end
+
+		local hasGun = getGunTool() ~= nil
+		local _, murderPos = getMurderer()
+		if autoGunShoot and hasGun and murderPos then
+			local distToMurder = (murderPos - currentRoot.Position).Magnitude
+			velocity.VectorVelocity = (distToMurder > 12) and ((murderPos - currentRoot.Position).Unit * SPEED) or Vector3.zero
+			shootMurdererIfReady()
+			if statusLabel then statusLabel.Text = string.format("กำลังยิงฆาตกร (ห่าง %.0f)", distToMurder) end
+			return
+		end
+
+		if autoGunShoot and not hasGun then
+			local gunObj, gunPos = findNearestDroppedGun()
+			if gunObj and gunPos and not isPositionNearMurderer(gunPos) then
+				local offset = gunPos - currentRoot.Position
+				local dist = offset.Magnitude
+				if dist > 1.5 then
+					velocity.VectorVelocity = offset.Unit * SPEED
+				else
+					velocity.VectorVelocity = Vector3.zero
+					pcall(function()
+						if firetouchinterest then
+							local part = getPartOrModelAdornee(gunObj)
+							if part then firetouchinterest(currentRoot, part, 0); firetouchinterest(currentRoot, part, 1) end
+						end
+					end)
+				end
+				if statusLabel then statusLabel.Text = string.format("กำลังบินไปเก็บปืน (ห่าง %.0f)", dist) end
+				return
+			end
+		end
+
+		if currentTarget then
+			local posNow = getPartOrModelPosition(currentTarget)
+			if not isCoinStillValid(currentTarget) or not posNow then
+				collectedSession[currentTarget] = true
+				coinsGainedSession += 1
+				currentTarget = nil
+				targetFirstTouchTime = nil
+			elseif isPositionNearMurderer(posNow) then
+				currentTarget = nil
+				targetFirstTouchTime = nil
+			end
+		end
+
+		if not currentTarget then
+			currentTarget = nearestCoin()
+			targetFirstTouchTime = nil
+		end
+
+		if not currentTarget then
+			table.clear(collectedSession)
+			lastCoinScanTime = 0
+			currentTarget = nearestCoin()
+			if not currentTarget then
+				velocity.VectorVelocity = Vector3.zero
+				if statusLabel then statusLabel.Text = "กำลังรอเหรียญเกิดใหม่..." end
+				return
+			end
+		end
+
+		local coinPos = getPartOrModelPosition(currentTarget)
+		if not coinPos then currentTarget = nil; return end
+
+		local destination = coinPos - Vector3.new(0, BELOW_COIN, 0)
+		local offset = destination - currentRoot.Position
+		local distance = offset.Magnitude
+
+		if distance <= ARRIVAL_DISTANCE then
+			velocity.VectorVelocity = Vector3.zero
+			if not targetFirstTouchTime then targetFirstTouchTime = tick() end
+
+			pcall(function()
+				local part = getPartOrModelAdornee(currentTarget)
+				if part and firetouchinterest then
+					firetouchinterest(currentRoot, part, 0)
+					firetouchinterest(currentRoot, part, 1)
+				end
+			end)
+
+			if statusLabel then statusLabel.Text = "กำลังเก็บเหรียญ..." end
+
+			if (tick() - targetFirstTouchTime) >= TARGET_STUCK_TIMEOUT then
+				collectedSession[currentTarget] = true
+				currentTarget = nil
+				targetFirstTouchTime = nil
+			end
+		else
+			targetFirstTouchTime = nil
+			if distance > 0.01 then
+				velocity.VectorVelocity = offset.Unit * SPEED
+				local lookPos = Vector3.new(destination.X, currentRoot.Position.Y, destination.Z)
+				if (lookPos - currentRoot.Position).Magnitude > 0.01 then
+					orientation.CFrame = CFrame.lookAt(currentRoot.Position, lookPos)
+				end
+			end
+			if statusLabel then
+				statusLabel.Text = string.format("บินเก็บเหรียญ • ความเร็ว %d (ห่าง %.0f)", SPEED, distance)
+			end
+		end
+	end)
+
+	return true
+end
+
+local function ensurePlayerEsp(plr)
+	if playerEspObjects[plr] then return playerEspObjects[plr] end
+	local parent = getEspParent()
+	local highlight = Instance.new("Highlight")
+	highlight.FillTransparency = 0.58
+	highlight.OutlineTransparency = 0
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Parent = parent
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.fromOffset(152, 34)
+	billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Parent = parent
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 12
+	label.TextStrokeTransparency = 0.25
+	label.TextStrokeColor3 = Color3.new(0, 0, 0)
+	label.Parent = billboard
+
+	playerEspObjects[plr] = { Highlight = highlight, Billboard = billboard, Label = label }
+	return playerEspObjects[plr]
+end
+
+local function ensureGunEsp(gunObj)
+	if gunEspObjects[gunObj] then return gunEspObjects[gunObj] end
+	local parent = getEspParent()
+	local highlight = Instance.new("Highlight")
+	highlight.FillColor = THEME.NeonGold
+	highlight.OutlineColor = THEME.NeonGold
+	highlight.FillTransparency = 0.45
+	highlight.OutlineTransparency = 0
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Parent = parent
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.fromOffset(136, 26)
+	billboard.StudsOffset = Vector3.new(0, 2.2, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Parent = parent
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = THEME.NeonGold
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 12
+	label.TextStrokeTransparency = 0.25
+	label.TextStrokeColor3 = Color3.new(0, 0, 0)
+	label.Parent = billboard
+
+	gunEspObjects[gunObj] = { Highlight = highlight, Billboard = billboard, Label = label }
+	return gunEspObjects[gunObj]
+end
+
+local function updateEsp()
+	if not keyVerified then return end
+	local _, _, myRoot = getCharacterParts()
+	local myPos = myRoot and myRoot.Position
+
+	if not roleEspEnabled then
+		clearAllPlayerEsp()
+	else
+		for plr in pairs(playerEspObjects) do
+			if not plr.Parent then clearPlayerEsp(plr) end
+		end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= player then
+				local char = plr.Character
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if char and root and hum and hum.Health > 0 then
+					local esp = ensurePlayerEsp(plr)
+					local roleName, roleColor = getPlayerRole(plr)
+					local distText = myPos and string.format(" [%.0fm]", (root.Position - myPos).Magnitude) or ""
+					esp.Highlight.Adornee = char
+					esp.Highlight.FillColor = roleColor
+					esp.Highlight.OutlineColor = roleColor
+					esp.Billboard.Adornee = root
+					esp.Label.TextColor3 = roleColor
+					esp.Label.Text = string.format("%s • %s%s", plr.DisplayName, roleName, distText)
+				else
+					clearPlayerEsp(plr)
+				end
+			end
+		end
+	end
+
+	if not gunEspEnabled then
+		clearAllGunEsp()
+	else
+		local activeGuns = {}
+		for _, gunObj in ipairs(findAllDroppedGuns()) do
+			activeGuns[gunObj] = true
+			local adornee = getPartOrModelAdornee(gunObj)
+			local pos = getPartOrModelPosition(gunObj)
+			if adornee and pos then
+				local esp = ensureGunEsp(gunObj)
+				local distText = myPos and string.format(" [%.0fm]", (pos - myPos).Magnitude) or ""
+				esp.Highlight.Adornee = gunObj
+				esp.Billboard.Adornee = adornee
+				esp.Label.Text = "ปืนตก" .. distText
+			else
+				clearGunEsp(gunObj)
+			end
+		end
+		for gunObj in pairs(gunEspObjects) do
+			if not activeGuns[gunObj] or not gunObj.Parent or not gunObj:IsDescendantOf(Workspace) then
+				clearGunEsp(gunObj)
+			end
+		end
+	end
+end
+
+espConnection = RunService.RenderStepped:Connect(function()
+	if tick() - lastEspUpdate >= 0.25 then
+		lastEspUpdate = tick()
+		pcall(updateEsp)
+		pcall(refreshProfileStatus)
+		if blackScreenEnabled then pcall(updateBlackScreenDisplay) end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(plr) clearPlayerEsp(plr) end)
+
+local function buildBottomLeftProfile()
+	local profileCard = Instance.new("Frame")
+	profileCard.Name = "ProfileCard"
+	profileCard.Size = UDim2.fromOffset(238, 66)
+	profileCard.Position = UDim2.new(0, 14, 1, -80)
+	profileCard.BackgroundColor3 = THEME.Card
+	profileCard.BackgroundTransparency = 0.08
+	profileCard.BorderSizePixel = 0
+	profileCard.ZIndex = 35
+	profileCard.Parent = gui
+	addCorner(profileCard, 12)
+	addStroke(profileCard, THEME.NeonCyan, 1.3, 0.2)
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 34, 52)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 18, 28)),
+	})
+	grad.Rotation = 35
+	grad.Parent = profileCard
+
+	local avatarHolder = Instance.new("Frame")
+	avatarHolder.Size = UDim2.fromOffset(46, 46)
+	avatarHolder.Position = UDim2.fromOffset(10, 10)
+	avatarHolder.BackgroundColor3 = THEME.Header
+	avatarHolder.BorderSizePixel = 0
+	avatarHolder.ZIndex = 36
+	avatarHolder.Parent = profileCard
+	addCorner(avatarHolder, 23)
+	addStroke(avatarHolder, THEME.NeonPurple, 1.5, 0.1)
+
+	local avatarImg = Instance.new("ImageLabel")
+	avatarImg.Size = UDim2.fromScale(1, 1)
+	avatarImg.BackgroundTransparency = 1
+	avatarImg.Image = "rbxthumb://type=AvatarHeadShot&w=150&h=150&id=" .. tostring(player.UserId)
+	avatarImg.ZIndex = 37
+	avatarImg.Parent = avatarHolder
+	addCorner(avatarImg, 23)
+
+	task.spawn(function()
+		local ok, thumb = pcall(function()
+			return Players:GetUserThumbnailAsync(player.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+		end)
+		if ok and thumb and avatarImg and avatarImg.Parent then
+			avatarImg.Image = thumb
+		end
+	end)
+
+	local onlineDot = Instance.new("Frame")
+	onlineDot.Size = UDim2.fromOffset(11, 11)
+	onlineDot.Position = UDim2.new(1, -10, 1, -10)
+	onlineDot.BackgroundColor3 = THEME.NeonGreen
+	onlineDot.BorderSizePixel = 0
+	onlineDot.ZIndex = 38
+	onlineDot.Parent = avatarHolder
+	addCorner(onlineDot, 6)
+	addStroke(onlineDot, THEME.Card, 1.5, 0)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, -68, 0, 18)
+	nameLbl.Position = UDim2.fromOffset(64, 8)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Text = string.format("%s (@%s)", player.DisplayName, player.Name)
+	nameLbl.TextColor3 = THEME.TextMain
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 12
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.ZIndex = 36
+	nameLbl.Parent = profileCard
+
+	local idLbl = Instance.new("TextLabel")
+	idLbl.Size = UDim2.new(1, -68, 0, 15)
+	idLbl.Position = UDim2.fromOffset(64, 25)
+	idLbl.BackgroundTransparency = 1
+	idLbl.Text = "UID: " .. tostring(player.UserId) .. "  •  CCXHUB"
+	idLbl.TextColor3 = THEME.TextSub
+	idLbl.Font = Enum.Font.GothamMedium
+	idLbl.TextSize = 10
+	idLbl.TextXAlignment = Enum.TextXAlignment.Left
+	idLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	idLbl.ZIndex = 36
+	idLbl.Parent = profileCard
+
+	profileStatusLabel = Instance.new("TextLabel")
+	profileStatusLabel.Size = UDim2.new(1, -68, 0, 16)
+	profileStatusLabel.Position = UDim2.fromOffset(64, 41)
+	profileStatusLabel.BackgroundTransparency = 1
+	profileStatusLabel.Text = "พร้อมใช้งาน"
+	profileStatusLabel.TextColor3 = THEME.NeonCyan
+	profileStatusLabel.Font = Enum.Font.GothamBold
+	profileStatusLabel.TextSize = 10
+	profileStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	profileStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	profileStatusLabel.ZIndex = 36
+	profileStatusLabel.Parent = profileCard
+
+	makeDraggable(profileCard, profileCard)
+	refreshProfileStatus()
+end
+
+local function playLoadingScreen(onFinished)
+	local loaderFrame = Instance.new("Frame")
+	loaderFrame.Name = "LoadingOverlay"
+	loaderFrame.Size = UDim2.fromScale(1, 1)
+	loaderFrame.BackgroundColor3 = Color3.fromRGB(9, 11, 18)
+	loaderFrame.BackgroundTransparency = 0
+	loaderFrame.BorderSizePixel = 0
+	loaderFrame.ZIndex = 80
+	loaderFrame.Parent = gui
+
+	local centerCard = Instance.new("Frame")
+	centerCard.Size = UDim2.fromOffset(316, 168)
+	centerCard.Position = UDim2.new(0.5, -158, 0.5, -84)
+	centerCard.BackgroundColor3 = THEME.Card
+	centerCard.BorderSizePixel = 0
+	centerCard.ZIndex = 81
+	centerCard.Parent = loaderFrame
+	addCorner(centerCard, 14)
+	addStroke(centerCard, THEME.NeonCyan, 1.5, 0.15)
+
+	local hubTitle = Instance.new("TextLabel")
+	hubTitle.Size = UDim2.new(1, -24, 0, 26)
+	hubTitle.Position = UDim2.fromOffset(12, 16)
+	hubTitle.BackgroundTransparency = 1
+	hubTitle.Text = "CCXHUB  //  NEON SYSTEM"
+	hubTitle.TextColor3 = THEME.NeonCyan
+	hubTitle.Font = Enum.Font.GothamBlack
+	hubTitle.TextSize = 15
+	hubTitle.ZIndex = 82
+	hubTitle.Parent = centerCard
+
+	local subTitle = Instance.new("TextLabel")
+	subTitle.Size = UDim2.new(1, -24, 0, 20)
+	subTitle.Position = UDim2.fromOffset(12, 44)
+	subTitle.BackgroundTransparency = 1
+	subTitle.Text = "กำลังเตรียมโมดูลสคริปต์..."
+	subTitle.TextColor3 = THEME.TextSub
+	subTitle.Font = Enum.Font.GothamMedium
+	subTitle.TextSize = 11
+	subTitle.ZIndex = 82
+	subTitle.Parent = centerCard
+
+	local barBg = Instance.new("Frame")
+	barBg.Size = UDim2.new(1, -32, 0, 12)
+	barBg.Position = UDim2.fromOffset(16, 82)
+	barBg.BackgroundColor3 = Color3.fromRGB(12, 14, 22)
+	barBg.BorderSizePixel = 0
+	barBg.ZIndex = 82
+	barBg.Parent = centerCard
+	addCorner(barBg, 6)
+	addStroke(barBg, THEME.Stroke, 1, 0.4)
+
+	local barFill = Instance.new("Frame")
+	barFill.Size = UDim2.new(0, 0, 1, 0)
+	barFill.BackgroundColor3 = THEME.NeonCyan
+	barFill.BorderSizePixel = 0
+	barFill.ZIndex = 83
+	barFill.Parent = barBg
+	addCorner(barFill, 6)
+
+	local barGrad = Instance.new("UIGradient")
+	barGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.NeonCyan),
+		ColorSequenceKeypoint.new(1, THEME.NeonPurple),
+	})
+	barGrad.Parent = barFill
+
+	local pctLabel = Instance.new("TextLabel")
+	pctLabel.Size = UDim2.new(1, -24, 0, 20)
+	pctLabel.Position = UDim2.fromOffset(12, 104)
+	pctLabel.BackgroundTransparency = 1
+	pctLabel.Text = "0%"
+	pctLabel.TextColor3 = THEME.TextMain
+	pctLabel.Font = Enum.Font.GothamBold
+	pctLabel.TextSize = 12
+	pctLabel.ZIndex = 82
+	pctLabel.Parent = centerCard
+
+	local steps = {
+		{ pct = 0.30, msg = "กำลังตรวจสอบตัวละครและอินเทอร์เฟซ..." },
+		{ pct = 0.65, msg = "กำลังโหลดระบบเก็บเหรียญ ESP และยิงอัตโนมัติ..." },
+		{ pct = 1.00, msg = "พร้อมใช้งาน!" },
+	}
+
+	task.spawn(function()
+		for _, st in ipairs(steps) do
+			if not loaderFrame or not loaderFrame.Parent then return end
+			subTitle.Text = st.msg
+			pctLabel.Text = string.format("%d%%", math.floor(st.pct * 100))
+			TweenService:Create(barFill, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = UDim2.new(st.pct, 0, 1, 0)
+			}):Play()
+			task.wait(0.32)
+		end
+
+		if loaderFrame and loaderFrame.Parent then
+			local fadeOut = TweenService:Create(loaderFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				BackgroundTransparency = 1
+			})
+			fadeOut:Play()
+			for _, desc in ipairs(loaderFrame:GetDescendants()) do
+				if desc:IsA("GuiObject") then
+					pcall(function()
+						TweenService:Create(desc, TweenInfo.new(0.22), { BackgroundTransparency = 1 }):Play()
+					end)
+				end
+				if desc:IsA("TextLabel") then
+					pcall(function()
+						TweenService:Create(desc, TweenInfo.new(0.22), { TextTransparency = 1 }):Play()
+					end)
+				end
+			end
+			task.wait(0.26)
+			if loaderFrame and loaderFrame.Parent then
+				loaderFrame:Destroy()
+			end
+		end
+
+		if onFinished then
+			onFinished()
+		end
+	end)
+end
+
+local function buildMainHubUI(playerGui)
+	blackScreenFrame = Instance.new("Frame")
+	blackScreenFrame.Name = "BlackScreenOverlay"
+	blackScreenFrame.Size = UDim2.new(1, 120, 1, 120)
+	blackScreenFrame.Position = UDim2.fromOffset(-60, -60)
+	blackScreenFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	blackScreenFrame.BackgroundTransparency = 0
+	blackScreenFrame.BorderSizePixel = 0
+	blackScreenFrame.ZIndex = 10
+	blackScreenFrame.Visible = false
+	blackScreenFrame.Parent = gui
+
+	local statsCard = Instance.new("Frame")
+	statsCard.Size = UDim2.fromOffset(330, 212)
+	statsCard.Position = UDim2.new(0.5, -165, 0.5, -106)
+	statsCard.BackgroundColor3 = THEME.Card
+	statsCard.BorderSizePixel = 0
+	statsCard.ZIndex = 11
+	statsCard.Parent = blackScreenFrame
+	addCorner(statsCard, 12)
+	addStroke(statsCard, THEME.NeonCyan, 1.3, 0.2)
+
+	local statsTitle = Instance.new("TextLabel")
+	statsTitle.Size = UDim2.new(1, -24, 0, 28)
+	statsTitle.Position = UDim2.fromOffset(12, 10)
+	statsTitle.BackgroundTransparency = 1
+	statsTitle.Text = "สรุปผลการฟาร์ม • CCXHUB"
+	statsTitle.TextColor3 = THEME.NeonCyan
+	statsTitle.Font = Enum.Font.GothamBold
+	statsTitle.TextSize = 14
+	statsTitle.TextXAlignment = Enum.TextXAlignment.Left
+	statsTitle.ZIndex = 12
+	statsTitle.Parent = statsCard
+
+	statsLabel = Instance.new("TextLabel")
+	statsLabel.Size = UDim2.new(1, -24, 0, 118)
+	statsLabel.Position = UDim2.fromOffset(12, 42)
+	statsLabel.BackgroundTransparency = 1
+	statsLabel.TextColor3 = THEME.TextMain
+	statsLabel.Font = Enum.Font.GothamMedium
+	statsLabel.TextSize = 12
+	statsLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statsLabel.TextYAlignment = Enum.TextYAlignment.Top
+	statsLabel.LineHeight = 1.25
+	statsLabel.ZIndex = 12
+	statsLabel.Parent = statsCard
+	updateBlackScreenDisplay()
+
+	exitBlackBtn = Instance.new("TextButton")
+	exitBlackBtn.Size = UDim2.new(1, -24, 0, 34)
+	exitBlackBtn.Position = UDim2.fromOffset(12, 166)
+	exitBlackBtn.BackgroundColor3 = THEME.CardHover
+	exitBlackBtn.BorderSizePixel = 0
+	exitBlackBtn.Text = "ปิดโหมดจอดำ"
+	exitBlackBtn.TextColor3 = THEME.TextMain
+	exitBlackBtn.Font = Enum.Font.GothamBold
+	exitBlackBtn.TextSize = 12
+	exitBlackBtn.ZIndex = 12
+	exitBlackBtn.Parent = statsCard
+	addCorner(exitBlackBtn, 8)
+	addStroke(exitBlackBtn, THEME.NeonPurple, 1, 0.35)
+
+	local quickUiBtn = Instance.new("TextButton")
+	quickUiBtn.Name = "QuickToggleUI"
+	quickUiBtn.Size = UDim2.fromOffset(92, 32)
+	quickUiBtn.Position = UDim2.new(1, -106, 0, 56)
+	quickUiBtn.BackgroundColor3 = THEME.Card
+	quickUiBtn.BorderSizePixel = 0
+	quickUiBtn.Text = "ซ่อนเมนู"
+	quickUiBtn.TextColor3 = THEME.NeonCyan
+	quickUiBtn.Font = Enum.Font.GothamBold
+	quickUiBtn.TextSize = 11
+	quickUiBtn.ZIndex = 30
+	quickUiBtn.Parent = gui
+	addCorner(quickUiBtn, 8)
+	addStroke(quickUiBtn, THEME.NeonCyan, 1.2, 0.25)
+	makeDraggable(quickUiBtn, quickUiBtn)
+
+	mainPanel = Instance.new("Frame")
+	mainPanel.Name = "Main"
+	mainPanel.Size = UDim2.fromOffset(304, 448)
+	mainPanel.Position = UDim2.new(0.5, -152, 0.5, -224)
+	mainPanel.BackgroundColor3 = THEME.Bg
+	mainPanel.BorderSizePixel = 0
+	mainPanel.ZIndex = 20
+	mainPanel.Parent = gui
+	addCorner(mainPanel, 14)
+	addStroke(mainPanel, THEME.NeonCyan, 1.4, 0.18)
+
+	local headerBar = Instance.new("Frame")
+	headerBar.Size = UDim2.new(1, 0, 0, 44)
+	headerBar.BackgroundColor3 = THEME.Header
+	headerBar.BorderSizePixel = 0
+	headerBar.ZIndex = 21
+	headerBar.Parent = mainPanel
+	addCorner(headerBar, 14)
+
+	local headerAccent = Instance.new("Frame")
+	headerAccent.Size = UDim2.new(1, -24, 0, 2)
+	headerAccent.Position = UDim2.new(0, 12, 1, -2)
+	headerAccent.BackgroundColor3 = THEME.NeonCyan
+	headerAccent.BorderSizePixel = 0
+	headerAccent.ZIndex = 22
+	headerAccent.Parent = headerBar
+
+	local header = Instance.new("TextButton")
+	header.Size = UDim2.new(1, -48, 1, 0)
+	header.Position = UDim2.fromOffset(12, 0)
+	header.BackgroundTransparency = 1
+	header.Text = "CCXHUB  •  NEON EDITION"
+	header.TextColor3 = THEME.TextMain
+	header.Font = Enum.Font.GothamBlack
+	header.TextSize = 13
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	header.ZIndex = 22
+	header.Parent = headerBar
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.fromOffset(30, 30)
+	minBtn.Position = UDim2.new(1, -38, 0.5, -15)
+	minBtn.BackgroundColor3 = THEME.CardHover
+	minBtn.BorderSizePixel = 0
+	minBtn.Text = "-"
+	minBtn.TextColor3 = THEME.NeonCyan
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 16
+	minBtn.ZIndex = 23
+	minBtn.Parent = headerBar
+	addCorner(minBtn, 7)
+	addStroke(minBtn, THEME.Stroke, 1, 0.3)
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -44)
+	body.Position = UDim2.fromOffset(0, 44)
+	body.BackgroundTransparency = 1
+	body.ZIndex = 21
+	body.Parent = mainPanel
+
+	local function makeSectionTitle(text, y)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -24, 0, 18)
+		lbl.Position = UDim2.fromOffset(12, y)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = text
+		lbl.TextColor3 = THEME.NeonPurple
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.ZIndex = 22
+		lbl.Parent = body
+	end
+
+	local function createRowButton(name, labelText, y, isToggle, initialActive)
+		local btn = Instance.new("TextButton")
+		btn.Name = name
+		btn.Size = UDim2.new(1, -24, 0, 34)
+		btn.Position = UDim2.fromOffset(12, y)
+		btn.BackgroundColor3 = THEME.Card
+		btn.BorderSizePixel = 0
+		btn.Text = ""
+		btn.ZIndex = 22
+		btn.Parent = body
+		addCorner(btn, 8)
+		addStroke(btn, THEME.Stroke, 1, 0.35)
+
+		local textLbl = Instance.new("TextLabel")
+		textLbl.Size = UDim2.new(1, -76, 1, 0)
+		textLbl.Position = UDim2.fromOffset(12, 0)
+		textLbl.BackgroundTransparency = 1
+		textLbl.Text = labelText
+		textLbl.TextColor3 = THEME.TextMain
+		textLbl.Font = Enum.Font.GothamMedium
+		textLbl.TextSize = 12
+		textLbl.TextXAlignment = Enum.TextXAlignment.Left
+		textLbl.ZIndex = 23
+		textLbl.Parent = btn
+
+		local badge = Instance.new("Frame")
+		badge.Size = UDim2.fromOffset(48, 20)
+		badge.Position = UDim2.new(1, -58, 0.5, -10)
+		badge.BackgroundColor3 = (isToggle and initialActive) and THEME.NeonGreen or Color3.fromRGB(45, 50, 68)
+		badge.BorderSizePixel = 0
+		badge.ZIndex = 23
+		badge.Parent = btn
+		addCorner(badge, 10)
+
+		local badgeText = Instance.new("TextLabel")
+		badgeText.Size = UDim2.fromScale(1, 1)
+		badgeText.BackgroundTransparency = 1
+		badgeText.Text = isToggle and (initialActive and "เปิด" or "ปิด") or "ตั้งค่า"
+		badgeText.TextColor3 = Color3.new(1, 1, 1)
+		badgeText.Font = Enum.Font.GothamBold
+		badgeText.TextSize = 10
+		badgeText.ZIndex = 24
+		badgeText.Parent = badge
+
+		return btn, textLbl, badge, badgeText
+	end
+
+	local function setToggleVisual(badge, badgeText, active)
+		badge.BackgroundColor3 = active and THEME.NeonGreen or Color3.fromRGB(45, 50, 68)
+		badgeText.Text = active and "เปิด" or "ปิด"
+	end
+
+	makeSectionTitle("การฟาร์มและการต่อสู้", 8)
+	local toggleBtn, toggleLbl, toggleBadge, toggleState = createRowButton("AutoFarm", "ระบบบินเก็บเหรียญอัตโนมัติ", 26, true, false)
+	local speedBtn, speedLbl, _, speedBadgeText = createRowButton("Speed", "ความเร็วในการบิน: " .. SPEED .. " / 50", 64, false, false)
+	speedBadgeText.Text = tostring(SPEED)
+	local gunBtn, _, gunBadge, gunState = createRowButton("GunShoot", "เก็บปืนไวและยิงฆาตกรอัตโนมัติ", 102, true, autoGunShoot)
+	local avoidBtn, _, avoidBadge, avoidState = createRowButton("AvoidMurder", "หลบเหรียญที่อยู่ใกล้ฆาตกร", 140, true, avoidMurderer)
+
+	makeSectionTitle("การมองเห็นและหน้าจอ", 180)
+	local roleEspBtn, _, roleBadge, roleState = createRowButton("RoleESP", "ESP บอกบทบาทผู้เล่น", 198, true, roleEspEnabled)
+	local gunEspBtn, _, gunEspBadge, gunEspState = createRowButton("GunESP", "ESP ตำแหน่งปืนที่ตก", 236, true, gunEspEnabled)
+	local blackBtn, _, blackBadge, blackState = createRowButton("BlackScreen", "โหมดจอดำ (แสดงเหรียญ / EXP / เวล)", 274, true, false)
+
+	local stopBtn = Instance.new("TextButton")
+	stopBtn.Size = UDim2.new(1, -24, 0, 32)
+	stopBtn.Position = UDim2.fromOffset(12, 316)
+	stopBtn.BackgroundColor3 = Color3.fromRGB(76, 24, 34)
+	stopBtn.BorderSizePixel = 0
+	stopBtn.Text = "หยุดทำงานและรีเซ็ต"
+	stopBtn.TextColor3 = THEME.NeonRed
+	stopBtn.Font = Enum.Font.GothamBold
+	stopBtn.TextSize = 12
+	stopBtn.ZIndex = 22
+	stopBtn.Parent = body
+	addCorner(stopBtn, 8)
+	addStroke(stopBtn, THEME.NeonRed, 1, 0.4)
+
+	statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -24, 0, 26)
+	statusLabel.Position = UDim2.fromOffset(12, 354)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "เริ่มนับเวลาคีย์แล้ว • เหลือ " .. formatTime(getRemainingKeySeconds())
+	statusLabel.TextColor3 = THEME.TextSub
+	statusLabel.Font = Enum.Font.GothamMedium
+	statusLabel.TextSize = 11
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	statusLabel.ZIndex = 22
+	statusLabel.Parent = body
+
+	quickUiBtn.MouseButton1Click:Connect(function()
+		setUiVisible(not uiVisible)
+		quickUiBtn.Text = uiVisible and "ซ่อนเมนู" or "เปิดเมนู"
+	end)
+
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		body.Visible = not minimized
+		minBtn.Text = minimized and "+" or "-"
+		mainPanel.Size = minimized and UDim2.fromOffset(304, 44) or UDim2.fromOffset(304, 448)
+	end)
+
+	toggleBtn.MouseButton1Click:Connect(function()
+		refreshPlayerStats()
+		if running then
+			stopFlight()
+			setToggleVisual(toggleBadge, toggleState, false)
+			toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+			statusLabel.Text = "หยุดฟาร์มชั่วคราว"
+		else
+			if startFlight() then
+				setToggleVisual(toggleBadge, toggleState, true)
+				toggleLbl.Text = "กำลังบินเก็บเหรียญอัตโนมัติ"
+			end
+		end
+	end)
+
+	speedBtn.MouseButton1Click:Connect(function()
+		speedIndex = (speedIndex % #SPEED_LEVELS) + 1
+		SPEED = SPEED_LEVELS[speedIndex]
+		speedLbl.Text = "ความเร็วในการบิน: " .. SPEED .. " / 50"
+		speedBadgeText.Text = tostring(SPEED)
+	end)
+
+	gunBtn.MouseButton1Click:Connect(function()
+		autoGunShoot = not autoGunShoot
+		setToggleVisual(gunBadge, gunState, autoGunShoot)
+	end)
+
+	avoidBtn.MouseButton1Click:Connect(function()
+		avoidMurderer = not avoidMurderer
+		setToggleVisual(avoidBadge, avoidState, avoidMurderer)
+	end)
+
+	roleEspBtn.MouseButton1Click:Connect(function()
+		roleEspEnabled = not roleEspEnabled
+		setToggleVisual(roleBadge, roleState, roleEspEnabled)
+		if not roleEspEnabled then clearAllPlayerEsp() else pcall(updateEsp) end
+	end)
+
+	gunEspBtn.MouseButton1Click:Connect(function()
+		gunEspEnabled = not gunEspEnabled
+		setToggleVisual(gunEspBadge, gunEspState, gunEspEnabled)
+		if not gunEspEnabled then clearAllGunEsp() else pcall(updateEsp) end
+	end)
+
+	blackBtn.MouseButton1Click:Connect(function()
+		setBlackScreen(not blackScreenEnabled)
+		setToggleVisual(blackBadge, blackState, blackScreenEnabled)
+	end)
+
+	exitBlackBtn.MouseButton1Click:Connect(function()
+		setBlackScreen(false)
+		setToggleVisual(blackBadge, blackState, false)
+	end)
+
+	stopBtn.MouseButton1Click:Connect(function()
+		stopFlight()
+		table.clear(collectedSession)
+		setToggleVisual(toggleBadge, toggleState, false)
+		toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+		statusLabel.Text = "หยุดทำงานและรีเซ็ตเรียบร้อย"
+	end)
+
+	makeDraggable(header, mainPanel)
+
+	player.CharacterAdded:Connect(function()
+		stopFlight()
+		table.clear(collectedSession)
+		if toggleBadge and toggleState and toggleLbl then
+			setToggleVisual(toggleBadge, toggleState, false)
+			toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+		end
+		if statusLabel and statusLabel.Parent then
+			statusLabel.Text = "พร้อมใช้งาน • เหลือ " .. formatTime(getRemainingKeySeconds())
+		end
+	end)
+end
+
+local function buildKeyGateUI(playerGui)
+	local keyFrame = Instance.new("Frame")
+	keyFrame.Name = "KeySystemFrame"
+	keyFrame.Size = UDim2.fromOffset(312, 206)
+	keyFrame.Position = UDim2.new(0.5, -156, 0.5, -103)
+	keyFrame.BackgroundColor3 = THEME.Bg
+	keyFrame.BorderSizePixel = 0
+	keyFrame.ZIndex = 40
+	keyFrame.Parent = gui
+	addCorner(keyFrame, 14)
+	addStroke(keyFrame, THEME.NeonCyan, 1.4, 0.18)
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 0, 28)
+	title.Position = UDim2.fromOffset(12, 12)
+	title.BackgroundTransparency = 1
+	title.Text = "CCXHUB • ยืนยันคีย์เข้าใช้งาน"
+	title.TextColor3 = THEME.NeonCyan
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.ZIndex = 41
+	title.Parent = keyFrame
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, -24, 0, 38)
+	box.Position = UDim2.fromOffset(12, 50)
+	box.BackgroundColor3 = THEME.Card
+	box.BorderSizePixel = 0
+	box.PlaceholderText = "กรอกคีย์ (เช่น TEST-123)..."
+	box.PlaceholderColor3 = THEME.TextSub
+	box.Text = ""
+	box.TextColor3 = THEME.TextMain
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.ZIndex = 41
+	box.Parent = keyFrame
+	addCorner(box, 8)
+	addStroke(box, THEME.Stroke, 1, 0.35)
+
+	local info = Instance.new("TextLabel")
+	info.Size = UDim2.new(1, -24, 0, 26)
+	info.Position = UDim2.fromOffset(12, 94)
+	info.BackgroundTransparency = 1
+	info.Text = "ยังไม่เริ่มนับเวลาจนกว่าจะกดใช้คีย์"
+	info.TextColor3 = THEME.TextSub
+	info.Font = Enum.Font.Gotham
+	info.TextSize = 11
+	info.ZIndex = 41
+	info.Parent = keyFrame
+
+	local useBtn = Instance.new("TextButton")
+	useBtn.Size = UDim2.new(1, -24, 0, 38)
+	useBtn.Position = UDim2.fromOffset(12, 130)
+	useBtn.BackgroundColor3 = THEME.NeonGreen
+	useBtn.BorderSizePixel = 0
+	useBtn.Text = "ใช้คีย์"
+	useBtn.TextColor3 = Color3.new(1, 1, 1)
+	useBtn.Font = Enum.Font.GothamBold
+	useBtn.TextSize = 13
+	useBtn.ZIndex = 41
+	useBtn.Parent = keyFrame
+	addCorner(useBtn, 8)
+
+	makeDraggable(title, keyFrame)
+
+	local checking = false
+	useBtn.MouseButton1Click:Connect(function()
+		if checking then return end
+		checking = true
+
+		local entered = string.gsub(box.Text, "%s+", "")
+		if entered == "" then
+			info.Text = "กรุณากรอกคีย์ก่อน"
+			info.TextColor3 = THEME.NeonRed
+			checking = false
+			return
+		end
+
+		info.Text = "กำลังตรวจสอบคีย์..."
+		info.TextColor3 = THEME.NeonCyan
+
+		local remoteTable = fetchRemoteKeys()
+		local entry = remoteTable and remoteTable[entered]
+
+		if (type(entry) == "table" and entry.enabled == true) or entry == true then
+			keyVerified = true
+			keyDurationSeconds = (type(entry) == "table" and tonumber(entry.duration_seconds)) or DEFAULT_KEY_DURATION
+			keyStartTime = os.time()
+
+			keyFrame:Destroy()
+			buildMainHubUI(playerGui)
+			refreshProfileStatus()
+		else
+			info.Text = "คีย์ไม่ถูกต้องหรือถูกปิดใช้งาน"
+			info.TextColor3 = THEME.NeonRed
+			checking = false
+		end
+	end)
+end
+
+local ok, err = pcall(function()
+	local playerGui = player:WaitForChild("PlayerGui")
+	local oldGui = playerGui:FindFirstChild("CCXHUB")
+	if oldGui then oldGui:Destroy() end
+
+	gui = Instance.new("ScreenGui")
+	gui.Name = "CCXHUB"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 100
+	gui.Parent = playerGui
+
+	buildBottomLeftProfile()
+
+	playLoadingScreen(function()
+		if KEY_SYSTEM_ENABLED then
+			buildKeyGateUI(playerGui)
+		else
+			keyVerified = true
+			keyStartTime = os.time()
+			buildMainHubUI(playerGui)
+		end
+		refreshProfileStatus()
+	end)
+end)
+
+if not ok then
+	warn("[CCXHUB] เกิดข้อผิดพลาด: " .. tostring(err))
+end
