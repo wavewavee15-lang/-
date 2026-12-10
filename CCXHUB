@@ -17,7 +17,7 @@ local player = Players.LocalPlayer
 -- ตั้งค่าระบบคีย์ (1 โค้ดต่อ 1 เครื่อง)
 -- ==========================================
 local KEY_SYSTEM_ENABLED = true
-local KEY_URL = "https://raw.githubusercontent.com/wavewavee15-lang/-/refs/heads/main/keys.json"
+local KEY_URL = "https://raw.githubusercontent.com/wavewavee15-lang/-/refs/heads/main/keyr.json"
 local KEY_UPDATE_URL = "" -- ตัวเลือก: ใส่ URL ฝั่งเซิร์ฟเวอร์ (POST) เพื่ออัปเดต used=true & hwid ถาวร
 local DEFAULT_KEY_DURATION = 3600
 
