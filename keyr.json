@@ -1,21 +1,18 @@
 {
-  "owner": "CCXHUB",
   "keys": {
-    "ERJCLD": {
+    "CCX-ONE-001": {
       "enabled": true,
-      "duration_seconds": 100000000000
+      "single_use": true,
+      "used": false,
+      "hwid": "",
+      "duration_seconds": 10000
     },
-    "FREE": {
+    "CCX-ONE-002": {
       "enabled": true,
-      "duration_seconds": 99999
-    },
-    "VIP-86400": {
-      "enabled": true,
-      "duration_seconds": 86400
-    },
-    "DISABLED-KEY": {
-      "enabled": false,
-      "duration_seconds": 3600
+      "single_use": true,
+      "used": false,
+      "hwid": "",
+      "duration_seconds": 10000
     }
   }
 }
