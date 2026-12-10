@@ -1,12 +1,5 @@
 --[[
-CCXHUB - LocalScript (ภาษาไทย)
-ฟีเจอร์:
-- หน้าโหลด + โปรไฟล์ผู้เล่นมุมล่างซ้าย (รูปอวตาร, ชื่อ, ID, สถานะ)
-- ระบบคีย์จากเว็บ (เริ่มนับเวลาเฉพาะตอนกดปุ่ม "ใช้คีย์")
-- บินเก็บเหรียญต่อเนื่อง + เลี่ยงเหรียญใกล้ฆาตกร + เก็บปืนไวและยิงฆาตกรอัตโนมัติ
-- ESP บอกบทบาทผู้เล่นและปืนตก
-- ปรับความเร็วได้สูงสุด 50 studs/s
-- โหมดจอดำเต็มจอ แสดงเหรียญที่ได้ EXP เลเวล และเวลาคีย์คงเหลือ (เปิด-ปิด UI ได้ตลอด)
+CCXHUB - LocalScript (ไม่ค้าง + ผูก 1 โค้ดต่อ 1 เครื่อง)
 ]]
 
 local Players = game:GetService("Players")
@@ -16,37 +9,40 @@ local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
+local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
 
 local player = Players.LocalPlayer
 
 -- ==========================================
--- ตั้งค่าระบบคีย์และเวลา
+-- ตั้งค่าระบบคีย์ (1 โค้ดต่อ 1 เครื่อง)
 -- ==========================================
 local KEY_SYSTEM_ENABLED = true
-local KEY_URL = "https://raw.githubusercontent.com/wavewavee15-lang/-/refs/heads/main/keyr.json" -- เปลี่ยนเป็นลิงก์ไฟล์คีย์บนเว็บของคุณ
-local DEFAULT_KEY_DURATION = 3600 -- วินาที (เริ่มนับตอนกด "ใช้คีย์")
+local KEY_URL = "https://raw.githubusercontent.com/wavewavee15-lang/-/refs/heads/main/keys.json"
+local KEY_UPDATE_URL = "" -- ตัวเลือก: ใส่ URL ฝั่งเซิร์ฟเวอร์ (POST) เพื่ออัปเดต used=true & hwid ถาวร
+local DEFAULT_KEY_DURATION = 3600
 
--- คีย์สำรองสำหรับทดสอบออฟไลน์
 local FALLBACK_KEYS = {
-	["TEST-123"] = { enabled = true, duration_seconds = 3600 },
+	["CCX-ONE-001"] = { enabled = true, single_use = true, used = false, hwid = "", duration_seconds = 3600 },
 }
 
 -- ==========================================
--- ตั้งค่าการทำงานของสคริปต์
+-- ตั้งค่าการสแกนเหรียญและบิน (กันค้าง)
 -- ==========================================
 local SPEED_LEVELS = { 20, 30, 40, 50 }
 local speedIndex = 1
 local SPEED = SPEED_LEVELS[speedIndex]
 
 local BELOW_COIN = 0.5
-local ARRIVAL_DISTANCE = 3.2
-local MURDERER_AVOID_DISTANCE = 18
-local TARGET_STUCK_TIMEOUT = 1.6
-local SCAN_INTERVAL = 0.25
+local ARRIVAL_DISTANCE = 3.6
+local MURDERER_AVOID_DISTANCE = 14
+local TARGET_STUCK_TIMEOUT = 1.35
+local SCAN_INTERVAL = 0.65
+local MAX_SCAN_INSTANCES = 1800
 
 local keyVerified = not KEY_SYSTEM_ENABLED
 local keyStartTime = nil
 local keyDurationSeconds = DEFAULT_KEY_DURATION
+local claimedKeysThisSession = {}
 
 local running = false
 local autoGunShoot = true
@@ -57,7 +53,7 @@ local blackScreenEnabled = false
 local uiVisible = true
 local minimized = false
 
-local flightConnection, noclipConnection, espConnection, tickerConnection
+local flightConnection, noclipConnection, espConnection
 local currentTarget
 local targetFirstTouchTime = nil
 local lastCoinScanTime = 0
@@ -111,6 +107,22 @@ local function addStroke(inst, color, thickness, transparency)
 	return s
 end
 
+local function getDeviceHWID()
+	local hwid = ""
+	pcall(function()
+		hwid = RbxAnalyticsService:GetClientId()
+	end)
+	if type(hwid) ~= "string" or #hwid == 0 then
+		pcall(function()
+			if gethwid then hwid = tostring(gethwid()) end
+		end)
+	end
+	if type(hwid) ~= "string" or #hwid == 0 then
+		hwid = "USER_" .. tostring(player.UserId)
+	end
+	return hwid
+end
+
 local function makeDraggable(dragHandle, targetFrame)
 	if not dragHandle or not targetFrame then return end
 	local dragging = false
@@ -130,7 +142,7 @@ local function makeDraggable(dragHandle, targetFrame)
 	end)
 
 	dragHandle.InputChanged:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch then
 			dragInput = input
 		end
 	end)
@@ -167,7 +179,7 @@ local function refreshProfileStatus()
 	if not profileStatusLabel or not profileStatusLabel.Parent then return end
 	local stateText = running and "กำลังฟาร์ม" or "สแตนด์บาย"
 	if not keyVerified then
-		profileStatusLabel.Text = "รออนุมัติคีย์ • พร้อมใช้งาน"
+		profileStatusLabel.Text = "รออนุมัติคีย์ • 1 เครื่อง/1 โค้ด"
 		profileStatusLabel.TextColor3 = THEME.NeonGold
 	elseif getRemainingKeySeconds() <= 0 then
 		profileStatusLabel.Text = "คีย์หมดอายุแล้ว"
@@ -199,6 +211,25 @@ local function fetchRemoteKeys()
 		end
 	end
 	return FALLBACK_KEYS
+end
+
+local function notifyServerKeyUsed(code, hwid)
+	if type(KEY_UPDATE_URL) ~= "string" or KEY_UPDATE_URL == "" then return end
+	pcall(function()
+		local payload = HttpService:JSONEncode({
+			key = code,
+			hwid = hwid,
+			userId = player.UserId,
+			used = true,
+		})
+		if syn and syn.request then
+			syn.request({ Url = KEY_UPDATE_URL, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = payload })
+		elseif http_request then
+			http_request({ Url = KEY_UPDATE_URL, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = payload })
+		else
+			HttpService:PostAsync(KEY_UPDATE_URL, payload, Enum.HttpContentType.ApplicationJson, false)
+		end
+	end)
 end
 
 local function getEspParent()
@@ -454,28 +485,57 @@ local function shootMurdererIfReady()
 	return true
 end
 
-local function scanCoinsCached()
+local function isLikelyCoin(obj)
+	if not obj or not obj.Parent then return false end
+	if not (obj:IsA("BasePart") or obj:IsA("Model")) then return false end
+	local ancChar = obj:FindFirstAncestorOfClass("Model")
+	if ancChar and ancChar:FindFirstChildOfClass("Humanoid") then return false end
+
+	local n = string.lower(obj.Name)
+	if n == "coin_server" or n == "coin" or string.find(n, "coin") or string.find(n, "gem") or string.find(n, "token") then
+		return true
+	end
+
+	local parent = obj.Parent
+	if parent and (parent.Name == "CoinContainer" or string.find(string.lower(parent.Name), "coin")) then
+		return true
+	end
+	return false
+end
+
+local function scanCoinsBounded()
 	local now = tick()
 	if now - lastCoinScanTime < SCAN_INTERVAL and #cachedCoins > 0 then
 		return cachedCoins
 	end
 	lastCoinScanTime = now
+
 	local list = {}
+	local visited = 0
 
 	for _, obj in ipairs(Workspace:GetDescendants()) do
 		if obj.Name == "CoinContainer" then
-			for _, child in ipairs(obj:GetChildren()) do
-				if child:IsA("BasePart") or child:IsA("Model") or child.Name == "Coin_Server" or string.find(string.lower(child.Name), "coin") then
-					table.insert(list, child)
+			for _, child in ipairs(obj:GetDescendants()) do
+				visited += 1
+				if visited > MAX_SCAN_INSTANCES then break end
+				if (child:IsA("BasePart") or child:IsA("Model")) and not (child:IsA("Model") and child:FindFirstChild("Coin_Server") and isLikelyCoin(child:FindFirstChild("Coin_Server"))) then
+					if isLikelyCoin(child) or child.Parent == obj then
+						table.insert(list, child)
+					end
 				end
 			end
 		end
+		if #list >= 250 then break end
 	end
 
 	if #list == 0 then
+		visited = 0
 		for _, obj in ipairs(Workspace:GetDescendants()) do
-			if obj.Name == "Coin_Server" and (obj:IsA("BasePart") or obj:IsA("Model")) then
+			visited += 1
+			if visited > MAX_SCAN_INSTANCES then break end
+			if isLikelyCoin(obj) then
 				table.insert(list, obj)
+				if #list >= 250 then break end
 			end
 		end
 	end
@@ -491,19 +551,30 @@ local function isCoinStillValid(coin)
 	if coin:IsA("BasePart") and coin.Transparency >= 0.98 then
 		return false
 	end
-	local pos = getPartOrModelPosition(coin)
-	return pos ~= nil
+	return getPartOrModelPosition(coin) ~= nil
 end
 
-local function nearestCoin()
+local function touchCoinNow(root, coin)
+	pcall(function()
+		local part = getPartOrModelAdornee(coin)
+		if part and part:IsA("BasePart") then
+			if firetouchinterest then
+				firetouchinterest(root, part, 0)
+				firetouchinterest(root, part, 1)
+			end
+		end
+	end)
+end
+
+local function nearestCoin(ignoreMurdererCheck)
 	local _, _, root = getCharacterParts()
 	if not root then return nil end
 
 	local best, bestDistance = nil, math.huge
-	for _, coin in ipairs(scanCoinsCached()) do
+	for _, coin in ipairs(scanCoinsBounded()) do
 		if not collectedSession[coin] and isCoinStillValid(coin) then
 			local pos = getPartOrModelPosition(coin)
-			if pos and not isPositionNearMurderer(pos) then
+			if pos and (ignoreMurdererCheck or not isPositionNearMurderer(pos)) then
 				local distance = (pos - root.Position).Magnitude
 				if distance < bestDistance then
 					best, bestDistance = coin, distance
@@ -528,13 +599,13 @@ local function stopFlight()
 
 	if flightConnection then flightConnection:Disconnect(); flightConnection = nil end
 	if noclipConnection then noclipConnection:Disconnect(); noclipConnection = nil end
-	if velocity then velocity:Destroy(); velocity = nil end
-	if orientation then orientation:Destroy(); orientation = nil end
-	if attachment then attachment:Destroy(); attachment = nil end
+	if velocity then pcall(function() velocity:Destroy() end); velocity = nil end
+	if orientation then pcall(function() orientation:Destroy() end); orientation = nil end
+	if attachment then pcall(function() attachment:Destroy() end); attachment = nil end
 
 	local character, humanoid = getCharacterParts()
 	if character then setCharacterCollision(character, true) end
-	if humanoid then humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+	if humanoid then pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
 	refreshProfileStatus()
 end
 
@@ -557,6 +628,7 @@ local function startFlight()
 	stopFlight()
 	running = true
 	table.clear(collectedSession)
+	lastCoinScanTime = 0
 	refreshProfileStatus()
 
 	attachment = Instance.new("Attachment")
@@ -580,7 +652,7 @@ local function startFlight()
 	orientation.CFrame = root.CFrame
 	orientation.Parent = root
 
-	humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+	pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
 
 	noclipConnection = RunService.Stepped:Connect(function()
 		if running and player.Character then
@@ -638,24 +710,27 @@ local function startFlight()
 				coinsGainedSession += 1
 				currentTarget = nil
 				targetFirstTouchTime = nil
-			elseif isPositionNearMurderer(posNow) then
+			elseif avoidMurderer and isPositionNearMurderer(posNow) then
 				currentTarget = nil
 				targetFirstTouchTime = nil
 			end
 		end
 
 		if not currentTarget then
-			currentTarget = nearestCoin()
+			currentTarget = nearestCoin(false)
+			if not currentTarget and avoidMurderer then
+				currentTarget = nearestCoin(true)
+			end
 			targetFirstTouchTime = nil
 		end
 
 		if not currentTarget then
 			table.clear(collectedSession)
 			lastCoinScanTime = 0
-			currentTarget = nearestCoin()
+			currentTarget = nearestCoin(true)
 			if not currentTarget then
 				velocity.VectorVelocity = Vector3.zero
-				if statusLabel then statusLabel.Text = "กำลังรอเหรียญเกิดใหม่..." end
+				if statusLabel then statusLabel.Text = "สแกนแล้วไม่พบเหรียญ กำลังรอเกิด..." end
 				return
 			end
 		end
@@ -670,14 +745,7 @@ local function startFlight()
 		if distance <= ARRIVAL_DISTANCE then
 			velocity.VectorVelocity = Vector3.zero
 			if not targetFirstTouchTime then targetFirstTouchTime = tick() end
-
-			pcall(function()
-				local part = getPartOrModelAdornee(currentTarget)
-				if part and firetouchinterest then
-					firetouchinterest(currentRoot, part, 0)
-					firetouchinterest(currentRoot, part, 1)
-				end
-			end)
+			touchCoinNow(currentRoot, currentTarget)
 
 			if statusLabel then statusLabel.Text = "กำลังเก็บเหรียญ..." end
 
@@ -823,7 +891,7 @@ local function updateEsp()
 end
 
 espConnection = RunService.RenderStepped:Connect(function()
-	if tick() - lastEspUpdate >= 0.25 then
+	if tick() - lastEspUpdate >= 0.35 then
 		lastEspUpdate = tick()
 		pcall(updateEsp)
 		pcall(refreshProfileStatus)
@@ -1013,8 +1081,8 @@ local function playLoadingScreen(onFinished)
 	pctLabel.Parent = centerCard
 
 	local steps = {
-		{ pct = 0.30, msg = "กำลังตรวจสอบตัวละครและอินเทอร์เฟซ..." },
-		{ pct = 0.65, msg = "กำลังโหลดระบบเก็บเหรียญ ESP และยิงอัตโนมัติ..." },
+		{ pct = 0.35, msg = "กำลังตรวจสอบตัวละครและระบบคีย์..." },
+		{ pct = 0.72, msg = "กำลังเตรียมตัวสแกนเหรียญและระบบบิน..." },
 		{ pct = 1.00, msg = "พร้อมใช้งาน!" },
 	}
 
@@ -1023,38 +1091,30 @@ local function playLoadingScreen(onFinished)
 			if not loaderFrame or not loaderFrame.Parent then return end
 			subTitle.Text = st.msg
 			pctLabel.Text = string.format("%d%%", math.floor(st.pct * 100))
-			TweenService:Create(barFill, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			TweenService:Create(barFill, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 				Size = UDim2.new(st.pct, 0, 1, 0)
 			}):Play()
-			task.wait(0.32)
+			task.wait(0.28)
 		end
 
 		if loaderFrame and loaderFrame.Parent then
-			local fadeOut = TweenService:Create(loaderFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			local fadeOut = TweenService:Create(loaderFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 				BackgroundTransparency = 1
 			})
 			fadeOut:Play()
 			for _, desc in ipairs(loaderFrame:GetDescendants()) do
 				if desc:IsA("GuiObject") then
-					pcall(function()
-						TweenService:Create(desc, TweenInfo.new(0.22), { BackgroundTransparency = 1 }):Play()
-					end)
+					pcall(function() TweenService:Create(desc, TweenInfo.new(0.2), { BackgroundTransparency = 1 }):Play() end)
 				end
 				if desc:IsA("TextLabel") then
-					pcall(function()
-						TweenService:Create(desc, TweenInfo.new(0.22), { TextTransparency = 1 }):Play()
-					end)
+					pcall(function() TweenService:Create(desc, TweenInfo.new(0.2), { TextTransparency = 1 }):Play() end)
 				end
 			end
-			task.wait(0.26)
-			if loaderFrame and loaderFrame.Parent then
-				loaderFrame:Destroy()
-			end
+			task.wait(0.24)
+			if loaderFrame and loaderFrame.Parent then loaderFrame:Destroy() end
 		end
 
-		if onFinished then
-			onFinished()
-		end
+		if onFinished then onFinished() end
 	end)
 end
 
@@ -1263,7 +1323,7 @@ local function buildMainHubUI(playerGui)
 	end
 
 	makeSectionTitle("การฟาร์มและการต่อสู้", 8)
-	local toggleBtn, toggleLbl, toggleBadge, toggleState = createRowButton("AutoFarm", "ระบบบินเก็บเหรียญอัตโนมัติ", 26, true, false)
+	local toggleBtn, toggleLbl, toggleBadge, toggleState = createRowButton("AutoFarm", "สแกนและบินเก็บเหรียญอัตโนมัติ", 26, true, false)
 	local speedBtn, speedLbl, _, speedBadgeText = createRowButton("Speed", "ความเร็วในการบิน: " .. SPEED .. " / 50", 64, false, false)
 	speedBadgeText.Text = tostring(SPEED)
 	local gunBtn, _, gunBadge, gunState = createRowButton("GunShoot", "เก็บปืนไวและยิงฆาตกรอัตโนมัติ", 102, true, autoGunShoot)
@@ -1292,7 +1352,7 @@ local function buildMainHubUI(playerGui)
 	statusLabel.Size = UDim2.new(1, -24, 0, 26)
 	statusLabel.Position = UDim2.fromOffset(12, 354)
 	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "เริ่มนับเวลาคีย์แล้ว • เหลือ " .. formatTime(getRemainingKeySeconds())
+	statusLabel.Text = "พร้อมใช้งาน • เหลือ " .. formatTime(getRemainingKeySeconds())
 	statusLabel.TextColor3 = THEME.TextSub
 	statusLabel.Font = Enum.Font.GothamMedium
 	statusLabel.TextSize = 11
@@ -1318,12 +1378,12 @@ local function buildMainHubUI(playerGui)
 		if running then
 			stopFlight()
 			setToggleVisual(toggleBadge, toggleState, false)
-			toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+			toggleLbl.Text = "สแกนและบินเก็บเหรียญอัตโนมัติ"
 			statusLabel.Text = "หยุดฟาร์มชั่วคราว"
 		else
 			if startFlight() then
 				setToggleVisual(toggleBadge, toggleState, true)
-				toggleLbl.Text = "กำลังบินเก็บเหรียญอัตโนมัติ"
+				toggleLbl.Text = "กำลังสแกนและบินเก็บเหรียญ"
 			end
 		end
 	end)
@@ -1371,7 +1431,7 @@ local function buildMainHubUI(playerGui)
 		stopFlight()
 		table.clear(collectedSession)
 		setToggleVisual(toggleBadge, toggleState, false)
-		toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+		toggleLbl.Text = "สแกนและบินเก็บเหรียญอัตโนมัติ"
 		statusLabel.Text = "หยุดทำงานและรีเซ็ตเรียบร้อย"
 	end)
 
@@ -1382,7 +1442,7 @@ local function buildMainHubUI(playerGui)
 		table.clear(collectedSession)
 		if toggleBadge and toggleState and toggleLbl then
 			setToggleVisual(toggleBadge, toggleState, false)
-			toggleLbl.Text = "ระบบบินเก็บเหรียญอัตโนมัติ"
+			toggleLbl.Text = "สแกนและบินเก็บเหรียญอัตโนมัติ"
 		end
 		if statusLabel and statusLabel.Parent then
 			statusLabel.Text = "พร้อมใช้งาน • เหลือ " .. formatTime(getRemainingKeySeconds())
@@ -1391,10 +1451,12 @@ local function buildMainHubUI(playerGui)
 end
 
 local function buildKeyGateUI(playerGui)
+	local myHwid = getDeviceHWID()
+
 	local keyFrame = Instance.new("Frame")
 	keyFrame.Name = "KeySystemFrame"
-	keyFrame.Size = UDim2.fromOffset(312, 206)
-	keyFrame.Position = UDim2.new(0.5, -156, 0.5, -103)
+	keyFrame.Size = UDim2.fromOffset(312, 212)
+	keyFrame.Position = UDim2.new(0.5, -156, 0.5, -106)
 	keyFrame.BackgroundColor3 = THEME.Bg
 	keyFrame.BorderSizePixel = 0
 	keyFrame.ZIndex = 40
@@ -1406,10 +1468,10 @@ local function buildKeyGateUI(playerGui)
 	title.Size = UDim2.new(1, -24, 0, 28)
 	title.Position = UDim2.fromOffset(12, 12)
 	title.BackgroundTransparency = 1
-	title.Text = "CCXHUB • ยืนยันคีย์เข้าใช้งาน"
+	title.Text = "CCXHUB • ยืนยันคีย์ (1 เครื่อง/โค้ด)"
 	title.TextColor3 = THEME.NeonCyan
 	title.Font = Enum.Font.GothamBold
-	title.TextSize = 14
+	title.TextSize = 13
 	title.ZIndex = 41
 	title.Parent = keyFrame
 
@@ -1418,7 +1480,7 @@ local function buildKeyGateUI(playerGui)
 	box.Position = UDim2.fromOffset(12, 50)
 	box.BackgroundColor3 = THEME.Card
 	box.BorderSizePixel = 0
-	box.PlaceholderText = "กรอกคีย์ (เช่น TEST-123)..."
+	box.PlaceholderText = "กรอกคีย์ (เช่น CCX-ONE-001)..."
 	box.PlaceholderColor3 = THEME.TextSub
 	box.Text = ""
 	box.TextColor3 = THEME.TextMain
@@ -1431,19 +1493,20 @@ local function buildKeyGateUI(playerGui)
 	addStroke(box, THEME.Stroke, 1, 0.35)
 
 	local info = Instance.new("TextLabel")
-	info.Size = UDim2.new(1, -24, 0, 26)
+	info.Size = UDim2.new(1, -24, 0, 28)
 	info.Position = UDim2.fromOffset(12, 94)
 	info.BackgroundTransparency = 1
-	info.Text = "ยังไม่เริ่มนับเวลาจนกว่าจะกดใช้คีย์"
+	info.Text = "1 โค้ดผูกกับ 1 เครื่อง • เริ่มนับเวลาเมื่อกดใช้"
 	info.TextColor3 = THEME.TextSub
 	info.Font = Enum.Font.Gotham
 	info.TextSize = 11
+	info.TextWrapped = true
 	info.ZIndex = 41
 	info.Parent = keyFrame
 
 	local useBtn = Instance.new("TextButton")
 	useBtn.Size = UDim2.new(1, -24, 0, 38)
-	useBtn.Position = UDim2.fromOffset(12, 130)
+	useBtn.Position = UDim2.fromOffset(12, 134)
 	useBtn.BackgroundColor3 = THEME.NeonGreen
 	useBtn.BorderSizePixel = 0
 	useBtn.Text = "ใช้คีย์"
@@ -1469,13 +1532,43 @@ local function buildKeyGateUI(playerGui)
 			return
 		end
 
-		info.Text = "กำลังตรวจสอบคีย์..."
+		info.Text = "กำลังตรวจสอบสิทธิ์เครื่องและคีย์..."
 		info.TextColor3 = THEME.NeonCyan
 
 		local remoteTable = fetchRemoteKeys()
 		local entry = remoteTable and remoteTable[entered]
 
-		if (type(entry) == "table" and entry.enabled == true) or entry == true then
+		local valid = false
+		if type(entry) == "table" and entry.enabled == true then
+			local boundHwid = tostring(entry.hwid or "")
+			local isUsed = (entry.used == true)
+			local singleUse = (entry.single_use ~= false)
+
+			if claimedKeysThisSession[entered] and claimedKeysThisSession[entered] ~= myHwid then
+				info.Text = "โค้ดนี้ถูกใช้บนเครื่องอื่นไปแล้ว"
+				info.TextColor3 = THEME.NeonRed
+			elseif singleUse and (isUsed or (boundHwid ~= "" and boundHwid ~= myHwid)) then
+				info.Text = "โค้ดนี้ถูกใช้งานหรือผูกกับเครื่องอื่นแล้ว"
+				info.TextColor3 = THEME.NeonRed
+			else
+				valid = true
+			end
+		elseif entry == true then
+			if claimedKeysThisSession[entered] and claimedKeysThisSession[entered] ~= myHwid then
+				info.Text = "โค้ดนี้ถูกใช้ไปแล้ว"
+				info.TextColor3 = THEME.NeonRed
+			else
+				valid = true
+			end
+		else
+			info.Text = "คีย์ไม่ถูกต้องหรือถูกปิดใช้งาน"
+			info.TextColor3 = THEME.NeonRed
+		end
+
+		if valid then
+			claimedKeysThisSession[entered] = myHwid
+			notifyServerKeyUsed(entered, myHwid)
+
 			keyVerified = true
 			keyDurationSeconds = (type(entry) == "table" and tonumber(entry.duration_seconds)) or DEFAULT_KEY_DURATION
 			keyStartTime = os.time()
@@ -1484,8 +1577,6 @@ local function buildKeyGateUI(playerGui)
 			buildMainHubUI(playerGui)
 			refreshProfileStatus()
 		else
-			info.Text = "คีย์ไม่ถูกต้องหรือถูกปิดใช้งาน"
-			info.TextColor3 = THEME.NeonRed
 			checking = false
 		end
 	end)
