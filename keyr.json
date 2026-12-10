@@ -1,0 +1,21 @@
+{
+  "owner": "CCXHUB",
+  "keys": {
+    "TEST-123": {
+      "enabled": true,
+      "duration_seconds": 3600
+    },
+    "VIP-3600": {
+      "enabled": true,
+      "duration_seconds": 3600
+    },
+    "VIP-86400": {
+      "enabled": true,
+      "duration_seconds": 86400
+    },
+    "DISABLED-KEY": {
+      "enabled": false,
+      "duration_seconds": 3600
+    }
+  }
+}
