@@ -5,9 +5,9 @@
       "enabled": true,
       "duration_seconds": 100000000000
     },
-    "VIP-3600": {
+    "FREE": {
       "enabled": true,
-      "duration_seconds": 3600
+      "duration_seconds": 99999
     },
     "VIP-86400": {
       "enabled": true,
