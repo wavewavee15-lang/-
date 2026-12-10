@@ -23,7 +23,7 @@ local player = Players.LocalPlayer
 -- ตั้งค่าระบบคีย์และเวลา
 -- ==========================================
 local KEY_SYSTEM_ENABLED = true
-local KEY_URL = "https://example.com/keys.json" -- เปลี่ยนเป็นลิงก์ไฟล์คีย์บนเว็บของคุณ
+local KEY_URL = "https://raw.githubusercontent.com/wavewavee15-lang/-/refs/heads/main/keyr.json" -- เปลี่ยนเป็นลิงก์ไฟล์คีย์บนเว็บของคุณ
 local DEFAULT_KEY_DURATION = 3600 -- วินาที (เริ่มนับตอนกด "ใช้คีย์")
 
 -- คีย์สำรองสำหรับทดสอบออฟไลน์
